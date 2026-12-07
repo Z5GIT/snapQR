@@ -158,5 +158,5 @@ jobs:
             echo "### SnapQR APK is ready"
             echo ""
             echo "- Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
-            echo "- Direct download: https://github.com/${GITHUB_REPOSITORy/releases/download/${TAG}/SnapQR-${GITHUB_RUN_NUMBER}.apk"
+            echo "- Direct download: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/SnapQR-${GITHUB_RUN_NUMBER}.apk"
           } >> "$GITHUB_STEP_SUMMARY"
