@@ -1,1 +1,217 @@
-$(cat /workspace/chats/7d6ba77d64732d446f8ac2c1/wf-v2.yml)
+name: Build SnapQR APK
+
+# Builds an installable Android APK for SnapQR directly on GitHub Actions.
+# The APK always lands in one permanent release (tag "latest") with a fixed
+# asset name, so the download URL never changes:
+#   https://github.com/<owner>/<repo>/releases/latest/download/SnapQR.apk
+# Older auto-generated releases are removed on every run, so nothing piles up.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SnapQR-v*.zip"
+      - "SnapQR-source.zip"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: snapqr-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: SnapQR
+  APP_ID: com.z5git.snapqr
+  RELEASE_TAG: latest
+  APK_NAME: SnapQR.apk
+
+jobs:
+  build-apk:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Pick the newest source zip and unpack it
+        run: |
+          ZIP="$(ls -1 SnapQR-v*.zip 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$ZIP" ]; then
+            ZIP="SnapQR-source.zip"
+          fi
+          test -f "$ZIP"
+          echo "Using source: $ZIP"
+
+          rm -rf work
+          mkdir -p work
+          unzip -q "$ZIP" -d work
+
+          APP_DIR="$(dirname "$(find work -maxdepth 3 -name package.json -print -quit)")"
+          test -f "$APP_DIR/package.json"
+
+          VERSION="$(node -p "require('./$APP_DIR/package.json').version")"
+
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SOURCE_ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "Unpacked SnapQR $VERSION from $ZIP into $APP_DIR"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install web dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm install --no-audit --no-fund
+
+      - name: Test and build the web app
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm test
+          npm run build
+          test -f dist/index.html
+
+      - name: Wrap the web app with Capacitor
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm install --no-audit --no-fund \
+            @capacitor/core@7 \
+            @capacitor/cli@7 \
+            @capacitor/android@7
+
+          cat > capacitor.config.json <<JSON
+          {
+            "appId": "${APP_ID}",
+            "appName": "${APP_NAME}",
+            "webDir": "dist",
+            "android": {
+              "allowMixedContent": false
+            }
+          }
+          JSON
+
+          npx cap add android
+          npx cap sync android
+
+      - name: Set the app version name
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${APP_VERSION}\"/" app/build.gradle
+          grep -q "versionName \"${APP_VERSION}\"" app/build.gradle
+
+      - name: Allow camera access for QR scanning
+        working-directory: ${{ env.APP_DIR }}/android/app/src/main
+        run: |
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>#' AndroidManifest.xml
+          grep -q "android.permission.CAMERA" AndroidManifest.xml
+
+      - name: Apply the SnapQR launcher icon
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          test -f public/icon.png
+          if command -v convert >/dev/null 2>&1; then
+            for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+              dir="android/app/src/main/res/mipmap-${pair%%:*}"
+              size="${pair##*:}"
+              mkdir -p "$dir"
+              convert public/icon.png -resize "${size}x${size}" "$dir/ic_launcher.png"
+              convert public/icon.png -resize "${size}x${size}" "$dir/ic_launcher_round.png"
+            done
+            rm -f android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml \
+                  android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+          fi
+
+      - name: Ensure Android SDK platform 35
+        run: |
+          if command -v sdkmanager >/dev/null 2>&1; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set Up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Collect the APK
+        run: |
+          APK="$APP_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          cp "$APK" "$APK_NAME"
+          SHA256="$(sha256sum "$APK_NAME" | cut -d' ' -f1)"
+          echo "APK_SHA256=$SHA256" >> "$GITHUB_ENV"
+          ls -lh "$APK_NAME"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapQR-v${{ env.APP_VERSION }}-build-${{ github.run_number }}
+          path: SnapQR.apk
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - name: Publish the APK to the permanent "latest" release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete "$RELEASE_TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$RELEASE_TAG" "$APK_NAME" \
+            --title "SnapQR APK - latest (v${APP_VERSION})" \
+            --latest \
+            --notes "Always-current Android build of SnapQR, rebuilt automatically by GitHub Actions.
+
+          - Version: ${APP_VERSION}
+          - Build: ${GITHUB_RUN_NUMBER}
+          - Source: ${SOURCE_ZIP}
+          - Package id: ${APP_ID}
+          - Build type: debug (signed with the standard Android debug key)
+          - SHA-256: ${APK_SHA256}
+
+          **Stable download link** (always the newest build):
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${APK_NAME}
+
+          Install on Android and allow \"install from unknown sources\"."
+
+      - name: Remove older APK releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --limit 100 --json tagName --jq '.[].tagName' > tags.txt || true
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            [ "$tag" = "$RELEASE_TAG" ] && continue
+            case "$tag" in
+              apk-*)
+                echo "Deleting old release $tag"
+                gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+                ;;
+            esac
+          done < tags.txt
+          rm -f tags.txt
+          gh release list --limit 100
+
+      - name: Add download link to the job summary
+        run: |
+          {
+            echo "### SnapQR APK v${APP_VERSION} is ready"
+            echo ""
+            echo "- Stable download: https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${APK_NAME}"
+            echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+            echo "- SHA-256: \`${APK_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
